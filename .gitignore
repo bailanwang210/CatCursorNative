@@ -1,0 +1,15 @@
+# Build & runtime outputs
+build/
+CatCursor.exe
+test.log
+bench.log
+preferences.txt
+
+# Local reference images
+img/
+
+# Compiler intermediates
+*.obj
+*.res
+*.pdb
+*.ilk
