@@ -51,6 +51,38 @@ public:
                 }
             }
         }
+
+        // Precompute 3D basketball seam curves on unit sphere (equator, meridian, 2 side ribs)
+        constexpr int N = 64;
+        {
+            std::vector<std::array<double, 3>> eq;
+            eq.reserve(N + 1);
+            for (int i = 0; i <= N; ++i) {
+                double t = (static_cast<double>(i) / N) * TAU;
+                eq.push_back({std::cos(t), 0.0, std::sin(t)});
+            }
+            bballSeams_.push_back(std::move(eq));
+        }
+        {
+            std::vector<std::array<double, 3>> mer;
+            mer.reserve(N + 1);
+            for (int i = 0; i <= N; ++i) {
+                double t = (static_cast<double>(i) / N) * TAU;
+                mer.push_back({0.0, std::cos(t), std::sin(t)});
+            }
+            bballSeams_.push_back(std::move(mer));
+        }
+        for (int side : {-1, 1}) {
+            std::vector<std::array<double, 3>> rib;
+            rib.reserve(N + 1);
+            for (int i = 0; i <= N; ++i) {
+                double u = (static_cast<double>(i) / N) * TAU;
+                double alpha = 0.86 + 0.16 * std::cos(2.0 * u);
+                double sa = std::sin(alpha);
+                rib.push_back({static_cast<double>(side) * std::cos(alpha), sa * std::sin(u), sa * std::cos(u)});
+            }
+            bballSeams_.push_back(std::move(rib));
+        }
     }
 
     void setBounds(double x0, double w, double y0, double h, double scale, bool reset) {
@@ -178,7 +210,7 @@ public:
         }
     }
 
-    void draw(Canvas2D& ctx) const {
+    void draw(Canvas2D& ctx, bool basketball = false) const {
         double cx = x;
         double cy = z * SE - (y + r) * CE;
         ctx.save();
@@ -192,6 +224,68 @@ public:
             ctx.beginPath();
             ctx.ellipse(shX, shY, rad, rad * SE, 0.0, 0.0, TAU);
             ctx.fill();
+        }
+
+        if (basketball) {
+            // White sticker outline around basketball (no trailing yarn tail)
+            ctx.beginPath();
+            ctx.arc(cx, cy, r + 3.4, 0.0, TAU);
+            ctx.setFillStyle(RGBA::fromHex(0xF6F6F3));
+            ctx.fill();
+
+            // Spherical basketball body with 3D shading + rotating black seams
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0.0, TAU);
+            ctx.setFillStyle(RGBA::fromHex(0xC24E14)); // deep shadow side
+            ctx.fill();
+            ctx.clip();
+
+            // Lit orange main hemisphere
+            ctx.beginPath();
+            ctx.arc(cx - r * 0.16, cy - r * 0.18, r * 0.98, 0.0, TAU);
+            ctx.setFillStyle(RGBA::fromHex(0xE67125));
+            ctx.fill();
+
+            // Soft upper-left diffuse highlight
+            ctx.beginPath();
+            ctx.ellipse(cx - r * 0.34, cy - r * 0.36, r * 0.42, r * 0.28, -0.55, 0.0, TAU);
+            ctx.setFillStyle(RGBA::fromFloatAlpha(255, 190, 128, 0.36));
+            ctx.fill();
+
+            // 3D rotated basketball seams
+            ctx.setStrokeStyle(RGBA::fromHex(0x241C18));
+            ctx.setLineWidth(std::max(1.5, r * 0.095));
+            ctx.beginPath();
+            for (const auto& curve : bballSeams_) {
+                bool pen = false;
+                for (const auto& pt : curve) {
+                    double rx = m[0] * pt[0] + m[1] * pt[1] + m[2] * pt[2];
+                    double ry = m[3] * pt[0] + m[4] * pt[1] + m[5] * pt[2];
+                    double rz = m[6] * pt[0] + m[7] * pt[1] + m[8] * pt[2];
+                    if (rz * CE + ry * SE < -0.04) {
+                        pen = false;
+                        continue;
+                    }
+                    double sx = cx + rx * r;
+                    double sy = cy + (rz * SE - ry * CE) * r;
+                    if (pen) ctx.lineTo(sx, sy);
+                    else ctx.moveTo(sx, sy);
+                    pen = true;
+                }
+            }
+            ctx.stroke();
+            ctx.restore();
+
+            // Crisp dark rim inside sticker outline
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0.0, TAU);
+            ctx.setStrokeStyle(RGBA::fromHex(0x241C18));
+            ctx.setLineWidth(std::max(1.2, r * 0.075));
+            ctx.stroke();
+
+            ctx.restore();
+            return;
         }
 
         // Tail spline points
@@ -298,6 +392,7 @@ private:
     }
 
     std::vector<std::vector<std::array<double, 3>>> strands_;
+    std::vector<std::vector<std::array<double, 3>>> bballSeams_;
 };
 
 } // namespace cat

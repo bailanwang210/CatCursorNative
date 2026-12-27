@@ -70,6 +70,8 @@ public:
         }
     }
 
+    void setKeepYawOnRoll(bool keep) { keepYawOnRoll_ = keep; }
+
     void setScale(double s) {
         if (!(s > 0.0) || s == GA_) return;
         double ox = wq(RA_.x), oz = Bq(RA_.y);
@@ -340,7 +342,7 @@ public:
             switchState(ClipId::Roll, 0.15);
             pA_.v = 0.0; pA_.sum = 0.0;
             double CA = 65.0 * DEG * (std::sin(q_) > 0.0 ? 1.0 : -1.0);
-            if (!w_.active && rq_ < TUNE_WALK_ON) Z_ = {true, CA, 260.0 / oA_};
+            if (!keepYawOnRoll_ && !w_.active && rq_ < TUNE_WALK_ON) Z_ = {true, CA, 260.0 / oA_};
         }
 
         const auto& meta = clips.meta(pA_.name);
@@ -1429,6 +1431,7 @@ private:
     // Config & bounds
     double GA_ = 1.0;
     bool kA_ = false;
+    bool keepYawOnRoll_ = false;
     double PA_ = 1e30, Uq_ = 1e30;
 
     // Pointer & shake state

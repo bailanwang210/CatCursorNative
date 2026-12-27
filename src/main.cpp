@@ -1038,6 +1038,7 @@ struct App {
         lastTickMs = now;
 
         ctrl->setScale(sizeVal / 100.0);
+        ctrl->setKeepYawOnRoll(palicoMode);
         const auto& p = ctrl->update(dt, now);
         updateWandBend(p.hotX, p.hotY, dt, now);
 
@@ -1070,6 +1071,7 @@ struct App {
             popts.away = p.away;
             popts.isRunning = (std::strcmp(p.state, "run") == 0);
             popts.isWalking = (std::strcmp(p.state, "walk") == 0);
+            popts.isRolling = (std::strcmp(p.state, "roll") == 0);
             popts.pawMask = p.pawMask;
             popts.pawT = p.pawT;
             popts.hotX = p.hotX;
@@ -1124,7 +1126,7 @@ struct App {
                 yctx.save();
                 yctx.scale(dpiScale, dpiScale);
                 yctx.translate(-yDipX, -yDipY);
-                yarn.draw(yctx);
+                yarn.draw(yctx, palicoMode);
                 yctx.restore();
 
                 double op = yarnHeld ? 1.0 : std::clamp((900.0 - (now - yarnReleasedMs)) / 500.0, 0.0, 1.0);

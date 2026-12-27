@@ -36,6 +36,7 @@ public:
         double away = 0.0;
         bool isRunning = false;
         bool isWalking = false;
+        bool isRolling = false;
         int pawMask = 0;      // 1=Left, 2=Right, 3=Both
         double pawT = 0.0;
         double hotX = 0.0;    // Exact pointer hotspot screen X
@@ -44,6 +45,7 @@ public:
         double sampleWalkW = 0.0;
         double sampleRunW = 0.0;
         double samplePhase = 0.0;
+        double sampleRollAngle = 0.0;
     };
 
     void draw(Canvas2D& ctx, const CatPose& Q, const DrawOpts& opts) {
@@ -56,6 +58,13 @@ public:
 
         if (opts.shadow) {
             drawShadow(ctx, Q, st);
+        }
+
+        // Curled-ball roll form when wheel-rolling
+        if (rollBlend_ >= 0.32) {
+            drawRollBall(ctx, Q, st, opts);
+            ctx.restore();
+            return;
         }
 
         // Collect depth-sorted draw items (painter's algorithm by camera depth)
@@ -207,6 +216,7 @@ private:
         double sleepW = 0.0;
         double walkW = 0.0;
         double runW = 0.0;
+        double fallW = 0.0;
         double walkPhase = 0.0;
 
         // Key 3D points (in world space)
@@ -239,10 +249,51 @@ private:
     double pawTargetRelZ_ = 34.0;
     double pawImpactL_ = 0.0;
     double pawImpactR_ = 0.0;
+    // Curled-ball wheel-roll state
+    double rollBlend_ = 0.0;
+    double rollSpin_ = 0.0;
+    double rollVel_ = 0.0;
+    double prevRollPitch_ = 0.0;
+    bool hasPrevRollPitch_ = false;
 
     BipedState solveBiped(const CatPose& Q, const DrawOpts& opts) {
         BipedState s{};
         s.puff = clamp(Q.fx.puff, 0.0, 1.0);
+
+        // Update curled-ball wheel-roll blend & continuous 3D pitch-spin angle
+        if (opts.hasMotion) {
+            double dt = clamp(opts.dt, 0.0, 0.05);
+            if (opts.isRolling) {
+                if (!hasPrevRollPitch_) {
+                    prevRollPitch_ = Q.root.pitch;
+                    hasPrevRollPitch_ = true;
+                }
+                double dp = std::remainder(Q.root.pitch - prevRollPitch_, TAU);
+                prevRollPitch_ = Q.root.pitch;
+                rollSpin_ += dp;
+                double instVel = dp / std::max(dt, 0.004);
+                rollVel_ += (instVel - rollVel_) * (1.0 - std::exp(-dt / 0.08));
+                rollBlend_ += (1.0 - rollBlend_) * (1.0 - std::exp(-dt / 0.065));
+            } else {
+                hasPrevRollPitch_ = false;
+                if (rollBlend_ > 0.005) {
+                    rollSpin_ += rollVel_ * dt * 0.45;
+                    rollVel_ *= std::exp(-dt / 0.07);
+                    rollBlend_ += (0.0 - rollBlend_) * (1.0 - std::exp(-dt / 0.085));
+                    if (rollBlend_ < 0.005) {
+                        rollBlend_ = 0.0;
+                        rollVel_ = 0.0;
+                    }
+                } else {
+                    rollBlend_ = 0.0;
+                    rollVel_ = 0.0;
+                }
+            }
+        } else {
+            rollBlend_ = opts.isRolling ? 1.0 : 0.0;
+            rollSpin_ = opts.sampleRollAngle;
+            rollVel_ = opts.isRolling ? 12.0 : 0.0;
+        }
 
         // Update deliberate 0.62s bipedal paw-strike timeline targeting exact clicked pointer hotspot
         pawImpactL_ = 0.0;
@@ -326,27 +377,36 @@ private:
         double walkBounce = std::fabs(sL) * 1.1 * s.walkW;
         double runBounce  = std::fabs(sL) * 4.2 * s.runW;
         double seatW = clamp(s.sitW + s.sleepW, 0.0, 1.0);
-        double crouchY = -seatW * 8.5 - s.puff * 4.5 + walkBounce + runBounce;
+        double absRoll = std::fabs(Q.root.roll);
+        s.fallW = smooth(absRoll, 45.0 * DEG, 120.0 * DEG) * (1.0 - s.sleepW);
+        double rollTuck = smooth(rollBlend_, 0.0, 0.32);
+        double crouchY = -seatW * 8.5 - s.puff * 4.5 - s.fallW * 13.5 - rollTuck * 13.0 + walkBounce + runBounce;
 
-        double totalPitch = Q.root.pitch * 0.45 * (1.0 - s.sleepW)
+        // Suppress raw 360-deg Q.root.pitch during wheel-roll so bipedal torso never flips awkwardly.
+        // For SpinFall dizzy collapse, pitch backward -82 deg so Palico lies flat on its back (supine) facing up!
+        double pitchSuppress = 1.0 - smooth(rollBlend_, 0.0, 0.12);
+        double totalPitch = Q.root.pitch * 0.45 * (1.0 - s.sleepW) * (1.0 - s.fallW) * pitchSuppress
+                          - s.fallW * 82.0 * DEG
                           + s.runW * 18.0 * DEG
                           + s.walkW * 2.5 * DEG
                           + s.sleepW * 11.0 * DEG
-                          + s.puff * 10.0 * DEG;
+                          + s.puff * 10.0 * DEG
+                          + rollTuck * 26.0 * DEG;
         // Subtle wind-up lean back & strike lean forward during bipedal paw-strike
         if (pawAnimMask_ != 0 && s.sleepW < 0.2) {
             double windUp = smooth(pawAnimT_, 0.0, 0.24) * (1.0 - smooth(pawAnimT_, 0.26, 0.40));
             double strike = smooth(pawAnimT_, 0.28, 0.43) * (1.0 - smooth(pawAnimT_, 0.66, 0.96));
             totalPitch += (-7.0 * windUp + 13.0 * strike) * DEG;
         }
-        // Walk stays completely upright without swaying; sleep sits upright dozing
-        double totalRoll = Q.root.roll * (1.0 - clamp(strideW + s.sleepW, 0.0, 1.0));
+        // Walk stays upright; SpinFall fades roll out as Palico collapses supine (flat on back, not side-lying or headstand)
+        double clampedRoll = clamp(Q.root.roll, -38.0 * DEG, 38.0 * DEG);
+        double totalRoll = clampedRoll * (1.0 - clamp(strideW + s.sleepW + s.fallW, 0.0, 1.0));
         double sqY = clamp(Q.root.squash, 0.78, 1.25);
         double sqX = 1.0 / std::sqrt(sqY);
 
         s.yaw = Q.root.yaw;
         s.xf.rx = Q.root.x;
-        s.xf.ry = Q.root.y + crouchY;
+        s.xf.ry = Q.root.y * (1.0 - 0.70 * s.fallW) + crouchY;
         s.xf.rz = Q.root.z;
         s.xf.cy = std::cos(Q.root.yaw);
         s.xf.sy = std::sin(Q.root.yaw);
@@ -379,6 +439,13 @@ private:
             lFootL.z = mix(lFootL.z, 13.5, seatW);
             lFootR.y = mix(lFootR.y, 11.5, seatW);
             lFootR.z = mix(lFootR.z, 13.5, seatW);
+        }
+        if (s.fallW > 0.01) {
+            // Relaxed slightly splayed legs when lying flat dizzy
+            lFootL.x = mix(lFootL.x,  12.0, s.fallW);
+            lFootR.x = mix(lFootR.x, -12.0, s.fallW);
+            lFootL.z = mix(lFootL.z,  1.5, s.fallW);
+            lFootR.z = mix(lFootR.z, -1.5, s.fallW);
         }
         s.hipL = s.xf.toWorld(lHipL);
         s.footL = s.xf.toWorld(lFootL);
@@ -455,6 +522,15 @@ private:
             lHandR.y = mix(lHandR.y, 24.5, s.sleepW);
             lHandR.z = mix(lHandR.z, 12.5, s.sleepW);
         }
+        if (s.fallW > 0.01) {
+            // Sprawled dizzy arms when lying flat on desktop
+            lHandL.x = mix(lHandL.x,  25.5, s.fallW);
+            lHandL.y = mix(lHandL.y,  29.0, s.fallW);
+            lHandL.z = mix(lHandL.z,   3.5, s.fallW);
+            lHandR.x = mix(lHandR.x, -25.5, s.fallW);
+            lHandR.y = mix(lHandR.y,  29.0, s.fallW);
+            lHandR.z = mix(lHandR.z,   3.5, s.fallW);
+        }
 
         Vec3 lElbL{mix(lShL.x, lHandL.x, 0.55) + 1.8, mix(lShL.y, lHandL.y, 0.52) - s.runW * 2.5, mix(lShL.z, lHandL.z, 0.5) - s.runW * 3.0};
         Vec3 lElbR{mix(lShR.x, lHandR.x, 0.55) - 1.8, mix(lShR.y, lHandR.y, 0.52) - s.runW * 2.5, mix(lShR.z, lHandR.z, 0.5) - s.runW * 3.0};
@@ -470,9 +546,9 @@ private:
         Vec3 lHead{Q.head.x * 0.18 * (1.0 - s.sleepW), 57.5 + breath * 0.7 - s.sleepW * 1.8 - s.puff * 2.0, 1.2 + s.sleepW * 2.2};
         s.headCenter = s.xf.toWorld(lHead);
 
-        double hy = clamp(Q.head.yaw, -55.0 * DEG, 55.0 * DEG) * (1.0 - 0.6 * s.sleepW);
-        double hp = clamp(Q.head.pitch * 0.45, -22.0 * DEG, 26.0 * DEG) + s.sleepW * 10.0 * DEG;
-        double hr = clamp(Q.head.roll * 0.5, -20.0 * DEG, 20.0 * DEG) * (1.0 - clamp(strideW + 0.75 * s.sleepW, 0.0, 1.0));
+        double hy = clamp(Q.head.yaw, -55.0 * DEG, 55.0 * DEG) * (1.0 - 0.6 * s.sleepW) * (1.0 - 0.75 * s.fallW);
+        double hp = clamp(Q.head.pitch * 0.45, -22.0 * DEG, 26.0 * DEG) * (1.0 - s.fallW) + s.sleepW * 10.0 * DEG + s.fallW * 14.0 * DEG;
+        double hr = clamp(Q.head.roll * 0.5, -20.0 * DEG, 20.0 * DEG) * (1.0 - clamp(strideW + 0.75 * s.sleepW + 0.85 * s.fallW, 0.0, 1.0));
         double chy = std::cos(hy), shy = std::sin(hy);
         double chp = std::cos(hp), shp = std::sin(hp);
         double chr = std::cos(hr), shr = std::sin(hr);
@@ -563,8 +639,14 @@ private:
         double sc = Q.shadow.scale * (1.0 - clamp(Q.root.y / 90.0, 0.0, 0.45));
         double seatW = clamp(st.sitW + st.sleepW, 0.0, 1.0);
         Proj2 g = proj({Q.root.x, 0.0, Q.root.z});
-        double rx = (21.5 + seatW * 4.5) * sc;
-        double ry = (8.2 + seatW * 1.8) * sc;
+        if (st.fallW > 0.01) {
+            // Center shadow beneath horizontal lying body (between torsoMid and headCenter)
+            Proj2 midG = proj({0.55 * st.torsoMid.x + 0.45 * st.headCenter.x, 0.0, 0.55 * st.torsoMid.z + 0.45 * st.headCenter.z});
+            g.x = mix(g.x, midG.x, st.fallW);
+            g.y = mix(g.y, midG.y, st.fallW);
+        }
+        double rx = (21.5 + seatW * 4.5 + st.fallW * 14.0) * sc;
+        double ry = (8.2 + seatW * 1.8 + st.fallW * 8.5) * sc;
         double syOff = 1.5;
 
         ctx.save();
@@ -578,6 +660,359 @@ private:
         ctx.ellipse(g.x, g.y + syOff, rx * 0.85, ry * 0.85, 0, 0, TAU);
         ctx.fill();
         ctx.restore();
+    }
+
+    void drawRollBall(Canvas2D& ctx, const CatPose& Q, const BipedState& st, const DrawOpts& opts) const {
+        (void)st;
+        constexpr double R = 25.5;
+        double pop = mix(0.84, 1.0, smooth(rollBlend_, 0.32, 0.78));
+        double cy = std::cos(Q.root.yaw);
+        double sy = std::sin(Q.root.yaw);
+        double ca = std::cos(rollSpin_);
+        double sa = std::sin(rollSpin_);
+
+        double sq = 1.0 + 0.042 * std::cos(rollSpin_ * 2.0);
+        double sqX = pop * sq;
+        double sqY = pop / sq;
+
+        Proj2 g = proj({Q.root.x, 0.0, Q.root.z});
+        double bounceY = std::fabs(std::sin(rollSpin_ * 2.0)) * 3.6 + Q.root.y * 0.7;
+        double cx = g.x;
+        double cyScr = g.y - (R * pop + 1.5) * CE - bounceY * CE;
+
+        double spinAbs = std::fabs(rollVel_);
+        double speedVis = clamp((spinAbs - 2.0) / 14.0, 0.0, 1.0);
+        double pitchSign = (rollVel_ >= 0.0) ? 1.0 : -1.0;
+        double sideFactor = std::fabs(sy);      // 1 at pure side, 0 at pure front/back
+        double fbFactor   = std::fabs(cy);      // 1 at pure front/back, 0 at pure side
+
+        // True 3D ball transform: pitch rollSpin_ around local X axis, then yaw around world Y axis
+        auto rotPt = [&](double lx, double ly, double lz) -> Proj2 {
+            double x1 = lx;
+            double y1 = ly * ca - lz * sa;
+            double z1 = ly * sa + lz * ca;
+            double wx = x1 * cy + z1 * sy;
+            double wy = y1;
+            double wz = -x1 * sy + z1 * cy;
+            return {wx * R, (wz * SE - wy * CE) * R, wz * CE + wy * SE};
+        };
+
+        // 3D volumetric cone cat-ear (always plump from front, back, AND side views; never flattens to a needle)
+        struct EarCone {
+            Proj2 base, tip;
+            double depth;
+            bool isFront;
+        };
+        auto buildEar = [&](double side) -> EarCone {
+            Proj2 base = rotPt(side * 0.48, 0.74, 0.14);
+            Proj2 tip  = rotPt(side * 0.56, 1.32, -0.04 * pitchSign);
+            double d = 0.55 * tip.d + 0.45 * base.d;
+            return {base, tip, d, d >= 0.05};
+        };
+        EarCone earL = buildEar(-1.0);
+        EarCone earR = buildEar( 1.0);
+
+        auto traceEarCone = [&](const EarCone& e, bool openBase) {
+            double dx = e.tip.x - e.base.x;
+            double dy = e.tip.y - e.base.y;
+            double len = std::hypot(dx, dy);
+            if (len < 4.5) {
+                // End-on foreshortened ear: soft rounded hood bump instead of sharp triangle
+                ctx.beginPath();
+                ctx.arc(0.5 * (e.base.x + e.tip.x), 0.5 * (e.base.y + e.tip.y), 5.8, 0.0, TAU);
+                return;
+            }
+            double ux = dx / len, uy = dy / len;
+            double nx = -uy, ny = ux;
+            double halfW = clamp(6.6 + len * 0.14, 6.2, 8.6);
+            double b0x = e.base.x + nx * halfW, b0y = e.base.y + ny * halfW;
+            double b1x = e.base.x - nx * halfW, b1y = e.base.y - ny * halfW;
+            double c0x = e.base.x + ux * (len * 0.58) + nx * (halfW * 0.62);
+            double c0y = e.base.y + uy * (len * 0.58) + ny * (halfW * 0.62);
+            double c1x = e.base.x + ux * (len * 0.58) - nx * (halfW * 0.62);
+            double c1y = e.base.y + uy * (len * 0.58) - ny * (halfW * 0.62);
+            // Rounded ear tip to prevent sharp stroke miter spikes
+            double t0x = e.tip.x - ux * 1.4 + nx * 1.4, t0y = e.tip.y - uy * 1.4 + ny * 1.4;
+            double t1x = e.tip.x - ux * 1.4 - nx * 1.4, t1y = e.tip.y - uy * 1.4 - ny * 1.4;
+            ctx.beginPath();
+            ctx.moveTo(b0x, b0y);
+            ctx.quadraticCurveTo(c0x, c0y, t0x, t0y);
+            ctx.quadraticCurveTo(e.tip.x, e.tip.y, t1x, t1y);
+            ctx.quadraticCurveTo(c1x, c1y, b1x, b1y);
+            if (!openBase) ctx.closePath();
+        };
+
+        // Trailing dust puffs (sideways for side-roll, symmetric behind/below for front/back roll)
+        if (opts.fx && speedVis > 0.08) {
+            ctx.save();
+            for (int i = 0; i < 2; ++i) {
+                double ph = std::fmod(std::fabs(rollSpin_) * 0.65 + i * 0.5, 1.0);
+                double rad = (4.6 - ph * 2.6) * (0.6 + 0.4 * speedVis);
+                double al = (1.0 - ph) * 0.34 * speedVis;
+                ctx.setFillStyle(RGBA::fromFloatAlpha(235, 232, 224, al));
+                if (sideFactor >= fbFactor) {
+                    double sideDir = (sy >= 0.0 ? 1.0 : -1.0) * pitchSign;
+                    double dx = -sideDir * (18.0 + ph * 22.0);
+                    double dy = -3.0 - ph * 9.0;
+                    ctx.beginPath();
+                    ctx.arc(g.x + dx, g.y + dy, std::max(1.2, rad), 0.0, TAU);
+                    ctx.fill();
+                } else {
+                    double sgn = (i == 0) ? -1.0 : 1.0;
+                    double dx = sgn * (15.0 + ph * 12.0);
+                    double dy = 2.0 - ph * 10.0;
+                    ctx.beginPath();
+                    ctx.arc(g.x + dx, g.y + dy, std::max(1.2, rad), 0.0, TAU);
+                    ctx.fill();
+                }
+            }
+            ctx.restore();
+        }
+
+        // Pass 1: White sticker outer halo around 3D ball + both 3D ears
+        if (opts.outline) {
+            ctx.save();
+            ctx.translate(cx, cyScr);
+            ctx.scale(sqX, sqY);
+            ctx.setFillStyle(COL_STICKER);
+            ctx.setStrokeStyle(COL_STICKER);
+            ctx.setLineWidth(8.6);
+            traceEarCone(earL, false); ctx.fill(); ctx.stroke();
+            traceEarCone(earR, false); ctx.fill(); ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(0.0, 0.0, R + 4.3, 0.0, TAU);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // Pass 2: 3D depth-sorted back ears -> clipped 3D sphere body -> front ears
+        ctx.save();
+        ctx.translate(cx, cyScr);
+        ctx.scale(sqX, sqY);
+
+        auto drawEarSolid = [&](const EarCone& e, RGBA fillCol) {
+            traceEarCone(e, false);
+            ctx.setFillStyle(fillCol);
+            ctx.fill();
+            traceEarCone(e, true);
+            ctx.setStrokeStyle(COL_INK);
+            ctx.setLineWidth(3.0);
+            ctx.stroke();
+        };
+
+        // Ears currently behind the ball hemisphere
+        if (!earL.isFront) drawEarSolid(earL, COL_HOODIE_SHAD);
+        if (!earR.isFront) drawEarSolid(earR, COL_HOODIE_SHAD);
+
+        // Clipped 3D sphere interior
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0.0, 0.0, R, 0.0, TAU);
+        ctx.setFillStyle(COL_HOODIE);
+        ctx.fill();
+        ctx.clip();
+
+        // Helper to draw a 3D spherical meridian/seam curve (visible front hemisphere only)
+        auto drawSphereArc = [&](int steps, auto fn, RGBA col, double lw) {
+            ctx.setStrokeStyle(col);
+            ctx.setLineWidth(lw);
+            ctx.beginPath();
+            bool pen = false;
+            for (int i = 0; i <= steps; ++i) {
+                double t = static_cast<double>(i) / steps;
+                Vec3 u = fn(t);
+                Proj2 p = rotPt(u.x, u.y, u.z);
+                if (p.d < -0.05) { pen = false; continue; }
+                if (pen) ctx.lineTo(p.x, p.y);
+                else ctx.moveTo(p.x, p.y);
+                pen = true;
+            }
+            ctx.stroke();
+        };
+
+        // (A) Back hemisphere details: vertical hoodie spine seam + curved hoodie folds + grey ribbon
+        drawSphereArc(24, [](double t) -> Vec3 {
+            double ang = mix(-1.15, 1.15, t);
+            return {0.0, std::sin(ang), -std::cos(ang)};
+        }, COL_HOODIE_SHAD, 3.4);
+        drawSphereArc(20, [](double t) -> Vec3 {
+            double ang = mix(-0.85, 0.85, t);
+            return {-0.46 * std::cos(ang), std::sin(ang), -0.88 * std::cos(ang)};
+        }, COL_HOODIE_SHAD, 2.4);
+        drawSphereArc(20, [](double t) -> Vec3 {
+            double ang = mix(-0.85, 0.85, t);
+            return {0.46 * std::cos(ang), std::sin(ang), -0.88 * std::cos(ang)};
+        }, COL_HOODIE_SHAD, 2.4);
+
+        // Hoodie back center ink stitch
+        drawSphereArc(20, [](double t) -> Vec3 {
+            double ang = mix(-0.95, 0.95, t);
+            return {0.0, std::sin(ang), -std::cos(ang)};
+        }, COL_INK, 2.2);
+
+        // Grey twin-lobe ribbon on back of hoodie (visible when rolling through back hemisphere)
+        if (opts.withSword) {
+            Proj2 rC = rotPt(0.0, 0.30, -0.95);
+            if (rC.d > 0.08) {
+                Proj2 rL = rotPt(-0.26, 0.30, -0.92);
+                Proj2 rR = rotPt( 0.26, 0.30, -0.92);
+                double fScale = clamp(rC.d, 0.25, 1.0);
+                double rAng = std::atan2(rR.y - rL.y, rR.x - rL.x);
+                ctx.setFillStyle(COL_RIBBON);
+                ctx.setStrokeStyle(COL_INK);
+                ctx.setLineWidth(2.0);
+                ctx.beginPath();
+                ctx.ellipse(rL.x, rL.y, 4.8 * fScale, 2.9 * fScale, rAng - 0.25, 0.0, TAU);
+                ctx.fill(); ctx.stroke();
+                ctx.beginPath();
+                ctx.ellipse(rR.x, rR.y, 4.8 * fScale, 2.9 * fScale, rAng + 0.25, 0.0, TAU);
+                ctx.fill(); ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(rC.x, rC.y, 2.2 * fScale, 0.0, TAU);
+                ctx.fill(); ctx.stroke();
+            }
+        }
+
+        // (B) Front hemisphere details: curled cream fur belly/face cap + two symmetric tucked paws
+        Proj2 furC = rotPt(0.0, -0.26, 0.965);
+        if (furC.d > -0.35) {
+            // 3D spherical cap around (0, -0.26, 0.965)
+            constexpr int NSEG = 24;
+            double cY = -0.26, cZ = 0.965;
+            // Tangent basis on sphere at (0, cY, cZ): right=(1,0,0), up=(0, cZ, -cY)
+            ctx.beginPath();
+            for (int i = 0; i <= NSEG; ++i) {
+                double th = (static_cast<double>(i) / NSEG) * TAU;
+                double aX = 0.60 * std::cos(th);
+                double aY = 0.48 * std::sin(th);
+                double ang = std::hypot(aX, aY);
+                double caCap = std::cos(ang), saCap = (ang > 1e-6) ? (std::sin(ang) / ang) : 1.0;
+                double lx = saCap * aX;
+                double ly = caCap * cY + saCap * aY * cZ;
+                double lz = caCap * cZ - saCap * aY * cY;
+                Proj2 p = rotPt(lx, ly, lz);
+                double px = p.x, py = p.y;
+                if (p.d < 0.0) {
+                    double rad = std::hypot(px, py);
+                    if (rad > 1e-4) { px = px / rad * (R * 1.32); py = py / rad * (R * 1.32); }
+                }
+                if (i == 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+            }
+            ctx.closePath();
+            ctx.setFillStyle(COL_FUR);
+            ctx.fill();
+            ctx.setStrokeStyle(COL_INK);
+            ctx.setLineWidth(2.6);
+            ctx.stroke();
+
+            // Two symmetric tucked cream paws/feet inside the fur cap
+            for (double side : {-1.0, 1.0}) {
+                Proj2 paw = rotPt(side * 0.25, -0.34, 0.90);
+                if (paw.d > 0.05) {
+                    double ps = clamp(paw.d, 0.25, 1.0);
+                    ctx.beginPath();
+                    ctx.ellipse(paw.x, paw.y, 4.6 * ps, 3.6 * ps, 0.0, 0.0, TAU);
+                    ctx.setFillStyle(COL_FUR_SHAD);
+                    ctx.fill();
+                    ctx.setStrokeStyle(COL_INK);
+                    ctx.setLineWidth(2.1);
+                    ctx.stroke();
+                }
+            }
+        }
+
+        // Hoodie collar seam arc across front top of the curled ball
+        drawSphereArc(20, [](double t) -> Vec3 {
+            double u = mix(-0.78, 0.78, t);
+            double lx = std::sin(u);
+            double rem = std::cos(u);
+            return {lx * 0.88, 0.36 * rem, 0.93 * rem};
+        }, COL_INK, 2.2);
+
+        // Screen-space fixed 3D spherical lighting (light always upper-left)
+        ctx.beginPath();
+        ctx.arc(R * 0.36, R * 0.40, R * 1.02, 0.0, TAU);
+        ctx.setFillStyle(RGBA::fromFloatAlpha(22, 30, 62, 0.20));
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.ellipse(-R * 0.34, -R * 0.36, R * 0.44, R * 0.26, -0.58, 0.0, TAU);
+        ctx.setFillStyle(RGBA::fromFloatAlpha(168, 196, 255, 0.22));
+        ctx.fill();
+        ctx.restore(); // end sphere clip
+
+        // Crisp outer ink rim
+        ctx.beginPath();
+        ctx.arc(0.0, 0.0, R, 0.0, TAU);
+        ctx.setStrokeStyle(COL_INK);
+        ctx.setLineWidth(3.2);
+        ctx.stroke();
+
+        // Ears currently in front of the ball hemisphere (sorted back-to-front)
+        if (earL.isFront && earR.isFront) {
+            if (earL.depth <= earR.depth) {
+                drawEarSolid(earL, COL_HOODIE_SHAD);
+                drawEarSolid(earR, COL_HOODIE);
+            } else {
+                drawEarSolid(earR, COL_HOODIE_SHAD);
+                drawEarSolid(earL, COL_HOODIE);
+            }
+        } else if (earL.isFront) {
+            drawEarSolid(earL, COL_HOODIE);
+        } else if (earR.isFront) {
+            drawEarSolid(earR, COL_HOODIE);
+        }
+        ctx.restore();
+
+        // Pass 3: Orientation-aware motion blur arcs (circular for side roll, vertical symmetric for front/back roll)
+        if (opts.fx && speedVis > 0.05) {
+            ctx.save();
+            ctx.translate(cx, cyScr);
+            ctx.scale(sqX, sqY);
+            double baseAlpha = 0.22 + 0.42 * speedVis;
+
+            // Side-roll circular speed arcs
+            if (sideFactor > 0.25) {
+                double sAl = baseAlpha * smooth(sideFactor, 0.25, 0.70);
+                double sDir = (sy >= 0.0 ? 1.0 : -1.0) * pitchSign;
+                for (int k = 0; k < 2; ++k) {
+                    double rArc = R + 6.8 + k * 4.2;
+                    double aStart = rollSpin_ * sDir * (1.25 + k * 0.35) + k * PI;
+                    double aSpan = (0.75 + 0.45 * speedVis) * sDir;
+                    ctx.beginPath();
+                    if (aSpan >= 0.0) ctx.arc(0.0, 0.0, rArc, aStart, aStart + aSpan);
+                    else ctx.arc(0.0, 0.0, rArc, aStart + aSpan, aStart);
+                    ctx.setStrokeStyle(k == 0 ? RGBA::fromFloatAlpha(246, 248, 255, sAl)
+                                              : RGBA::fromFloatAlpha(132, 166, 232, sAl * 0.85));
+                    ctx.setLineWidth(k == 0 ? 2.6 : 2.0);
+                    ctx.stroke();
+                }
+            }
+
+            // Front/back-roll symmetric vertical tumble speed streaks on left & right flanks
+            if (fbFactor > 0.25) {
+                double fbAl = baseAlpha * smooth(fbFactor, 0.25, 0.70);
+                double vDir = (cy >= 0.0 ? 1.0 : -1.0) * pitchSign;
+                for (double side : {-1.0, 1.0}) {
+                    for (int k = 0; k < 2; ++k) {
+                        double ph = std::fmod(std::fabs(rollSpin_) * 0.55 + k * 0.5 + (side > 0 ? 0.18 : 0.0), 1.0);
+                        double yMid = vDir * mix(-16.0, 16.0, ph);
+                        double xOff = side * (R + 7.2 + k * 3.8);
+                        double len = 9.0 + 6.0 * speedVis;
+                        double fade = std::sin(ph * PI);
+                        ctx.beginPath();
+                        ctx.moveTo(xOff - side * 1.5, yMid - len * 0.5);
+                        ctx.quadraticCurveTo(xOff + side * 2.2, yMid, xOff - side * 1.5, yMid + len * 0.5);
+                        ctx.setStrokeStyle(k == 0 ? RGBA::fromFloatAlpha(246, 248, 255, fbAl * fade)
+                                                  : RGBA::fromFloatAlpha(132, 166, 232, fbAl * 0.85 * fade));
+                        ctx.setLineWidth(k == 0 ? 2.5 : 1.9);
+                        ctx.stroke();
+                    }
+                }
+            }
+            ctx.restore();
+        }
     }
 
     static void drawCapsule(Canvas2D& ctx, Proj2 a, Proj2 b, double rA, double rB,
